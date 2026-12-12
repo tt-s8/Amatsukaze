@@ -501,8 +501,13 @@ private:
     void genCaptionStream();
 
 public:
+    // レコーダーのカット編集等による大きなPTS不連続とみなす閾値 (秒)
+    // これ以上のギャップはdrop補正ではなくtsreplaceカットとして扱い、出力タイムラインを連続化する
+    static constexpr double kTsreplaceDiscontinuityThresholdSec = 2.0;
+
     // tsreplace 用カットリストを生成する。出力フレームがなければ空文字列を返す
-    std::string genTSReplaceCutManifest(const EncodeFileKey& key) const;
+    // hasDiscontinuity には大きなPTS不連続をカットとして含めたかどうかを返す
+    std::string genTSReplaceCutManifest(const EncodeFileKey& key, bool* hasDiscontinuity = nullptr) const;
 
     // WebVTT生成 (tsreadexのトレースとb24tovttを使用)
     void genWebVTT(const EncodeFileKey& key, const ConfigWrapper& setting,

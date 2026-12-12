@@ -105,8 +105,15 @@ static PtsGapOffsetFunc buildPtsGapOffsetFunc(const StreamReformInfo& reformInfo
         if (k > 0) {
             // Trim(CMカット)で飛ばした区間はPTSギャップとして現れるが、dropではないので累積時刻に含めない。
             // 元TSのフレームが連続していればdrop由来の実PTS差を、不連続なら公称1フレーム分を加算する。
-            if (indexValid && prevIdx >= 0 && idx == prevIdx + 1) {
-                accMs += (srcFrames[idx].pts - srcFrames[prevIdx].pts) * 1000.0 / MPEG_CLOCK_HZ;
+            // ただし大きなPTS不連続 (レコーダーのカット編集等) はtsreplaceカットとして
+            // 音声側のタイムスタンプからも差し引かれるため、ここでも累積時刻に含めない。
+            const double ptsDiffMs = (indexValid && prevIdx >= 0)
+                ? (srcFrames[idx].pts - srcFrames[prevIdx].pts) * 1000.0 / MPEG_CLOCK_HZ
+                : 0.0;
+            if (indexValid && prevIdx >= 0 && idx == prevIdx + 1
+                && ptsDiffMs - tickMs
+                    < StreamReformInfo::kTsreplaceDiscontinuityThresholdSec * 1000.0) {
+                accMs += ptsDiffMs;
             } else {
                 accMs += tickMs;
             }

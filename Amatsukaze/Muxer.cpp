@@ -151,10 +151,14 @@ void AMTMuxder::mux(EncodeFileKey key,
 
     tstring tsreplaceCutList;
     // CMカットなしでも、分割映像に対応する元TSの保持区間を音声へ反映する。
-    if (muxFormat == FORMAT_TSREPLACE
-        && (key.cm != CMTYPE_BOTH || fileIn.keyMax.format > 1 || fileIn.keyMax.div > 1)) {
-        const auto manifest = reformInfo_.genTSReplaceCutManifest(key);
-        if (!manifest.empty()) {
+    // 大きなPTS不連続 (レコーダーのカット編集等) がある場合も、
+    // 出力タイムラインを連続化するためカットリストを渡す。
+    if (muxFormat == FORMAT_TSREPLACE) {
+        bool hasDiscontinuity = false;
+        const auto manifest = reformInfo_.genTSReplaceCutManifest(key, &hasDiscontinuity);
+        if (!manifest.empty()
+            && (key.cm != CMTYPE_BOTH || fileIn.keyMax.format > 1 || fileIn.keyMax.div > 1
+                || hasDiscontinuity)) {
             tsreplaceCutList = setting_.getTmpTSReplaceCutListPath(key);
             WriteUTF8File(tsreplaceCutList, manifest);
             ctx.infoF(_T("tsreplace カットリスト: %s"), tsreplaceCutList.c_str());
