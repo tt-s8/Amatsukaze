@@ -1845,8 +1845,48 @@ std::vector<StreamReformInfo::KeepSegment> StreamReformInfo::getKeepSegments(con
     return keepSegs;
 }
 
-std::string StreamReformInfo::genTSReplaceCutManifest(const EncodeFileKey& key) const {
-    const auto keepSegs = getKeepSegments(key);
+std::string StreamReformInfo::genTSReplaceCutManifest(const EncodeFileKey& key, bool* hasDiscontinuity) const {
+    if (hasDiscontinuity != nullptr) {
+        *hasDiscontinuity = false;
+    }
+    // 保持区間を、フレームの不連続 (CMカット等) に加えて
+    // 大きなPTS不連続 (レコーダーのカット編集等) でも分割する。
+    // 後者をカットとして渡すことで、tsreplaceが音声・PCRのタイムスタンプから
+    // ギャップ分を差し引き、出力タイムラインに穴が空かなくなる。
+    const auto& file = outFiles_.at(key.key());
+    const auto& srcFrames = filterFrameList_[key.video];
+    const auto& frames = file.videoFrames;
+    std::vector<KeepSegment> keepSegs;
+    if (!frames.empty()) {
+        const double discontinuityThreshold =
+            kTsreplaceDiscontinuityThresholdSec * MPEG_CLOCK_HZ;
+        int segStart = 0;
+        for (int i = 1; i <= (int)frames.size(); i++) {
+            bool boundary = (i == (int)frames.size()) || (frames[i] != frames[i - 1] + 1);
+            if (!boundary) {
+                const auto& prev = srcFrames[frames[i - 1]];
+                const auto& cur = srcFrames[frames[i]];
+                if (cur.pts - (prev.pts + prev.frameDuration) >= discontinuityThreshold) {
+                    boundary = true;
+                    if (hasDiscontinuity != nullptr) {
+                        *hasDiscontinuity = true;
+                    }
+                    ctx.infoF(_T("tsreplace PTS不連続をカットとして扱います: %.3f秒のギャップ (frame=%d)"),
+                        (cur.pts - (prev.pts + prev.frameDuration)) / MPEG_CLOCK_HZ, frames[i]);
+                }
+            }
+            if (boundary) {
+                const int startIdx = frames[segStart];
+                const int endIdx = frames[i - 1];
+                const double startPts = srcFrames[startIdx].pts;
+                const double endPts = srcFrames[endIdx].pts + srcFrames[endIdx].frameDuration;
+                if (endPts > startPts) {
+                    keepSegs.push_back({ startPts, endPts });
+                }
+                segStart = i;
+            }
+        }
+    }
     if (keepSegs.empty()) {
         return std::string();
     }
