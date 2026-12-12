@@ -255,6 +255,28 @@ private:
     bool videoOk;
 };
 
+// ネイティブ単体テストからTsInfoParserの結果を確認するためのC ABI。
+// TsInfoParserやJSTTimeはDLLから公開されていないため、188バイト単位の
+// TSパケット列を入力し、取得できた情報の要約を返す。
+struct TsInfoForTestResult {
+    int hasServiceInfo;
+    int serviceCount;
+    int serviceId;
+    int providerNameLength;
+    int serviceNameLength;
+    int eventNameLength;
+    int eventTextLength;
+    int nibbleCount;
+    int nibbleLevel1;
+    int nibbleLevel2;
+    int timeValues[6];  // 年,月,日,時,分,秒
+    int startValues[3]; // 時,分,秒
+};
+
+// 成功時0、引数不正時-1を返す。
+extern "C" AMATSUKAZE_API int ParseTsInfoForTest(const uint8_t* data, size_t length,
+    TsInfoForTestResult* output);
+
 // ネイティブ単体テストからARIB文字列変換(GetAribString)を呼び出すためのC ABI。
 // 成功時0、引数不正時-1、出力バッファ不足時-2 (outputLengthに必要な文字数) を返す。
 extern "C" AMATSUKAZE_API int DecodeAribStringForTest(const uint8_t* data, size_t length,

@@ -3684,31 +3684,19 @@ bool TestPartialTs(tstring& diagnostic) {
     }
 
     // TsInfo側でもSITからサービス・番組・開始時刻・現在時刻が取れること
-    AMTContext ctx;
-    TsInfoParser parser(ctx);
-    for (size_t pos = 0; pos + TS_PACKET_SIZE <= ts.bytes.size(); pos += TS_PACKET_SIZE) {
-        TsPacket packet(const_cast<uint8_t*>(ts.bytes.data() + pos));
-        if (packet.parse()) {
-            parser.inputTsPacket((int64_t)(pos / TS_PACKET_SIZE), packet);
-        }
-    }
-    int year, month, day, hour, minute, second;
-    parser.getTime().getDay(year, month, day);
-    parser.getTime().getTime(hour, minute, second);
-    int startHour, startMinute, startSecond;
-    parser.getStartTime().getTime(startHour, startMinute, startSecond);
-    const auto& services = parser.getServiceList();
-    const auto& content = parser.getContent(0);
-    const bool ok = parser.hasServiceInfo()
-        && services.size() == 1 && services[0].serviceId == SID
-        && !services[0].name_utf8.empty() && !services[0].provider_utf8.empty()
-        && !content.eventName_utf8.empty() && !content.text_utf8.empty()
-        && content.nibbles.size() == 1
-        && content.nibbles[0].content_nibble_level_1 == 8
-        && content.nibbles[0].content_nibble_level_2 == 7
-        && year == 2026 && month == 10 && day == 5
-        && hour == 22 && minute == 16 && second == 30
-        && startHour == 22 && startMinute == 0 && startSecond == 0;
+    // (TsInfoParserはDLL非公開のため、テスト用C ABI経由で確認する)
+    TsInfoForTestResult info{};
+    const bool ok = ParseTsInfoForTest(ts.bytes.data(), ts.bytes.size(), &info) == 0
+        && info.hasServiceInfo != 0
+        && info.serviceCount == 1 && info.serviceId == SID
+        && info.serviceNameLength > 0 && info.providerNameLength > 0
+        && info.eventNameLength > 0 && info.eventTextLength > 0
+        && info.nibbleCount == 1
+        && info.nibbleLevel1 == 8
+        && info.nibbleLevel2 == 7
+        && info.timeValues[0] == 2026 && info.timeValues[1] == 10 && info.timeValues[2] == 5
+        && info.timeValues[3] == 22 && info.timeValues[4] == 16 && info.timeValues[5] == 30
+        && info.startValues[0] == 22 && info.startValues[1] == 0 && info.startValues[2] == 0;
     return Expect(ok, _T("SITからサービス・番組情報を取得できません"), diagnostic);
 }
 
