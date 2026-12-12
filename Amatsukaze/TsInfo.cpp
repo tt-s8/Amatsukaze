@@ -652,6 +652,47 @@ extern "C" AMATSUKAZE_API void* TsSlimFilter_Create(AMTContext * ctx, int videoP
 extern "C" AMATSUKAZE_API void TsSlimFilter_Delete(TsSlimFilter * ptr) { delete ptr; }
 extern "C" AMATSUKAZE_API bool TsSlimFilter_Exec(TsSlimFilter * ptr, const tchar * srcpath, const tchar * dstpath, TS_SLIM_CALLBACK cb) { return ptr->exec(srcpath, dstpath, cb); }
 
+extern "C" int ParseTsInfoForTest(const uint8_t* data, size_t length,
+    TsInfoForTestResult* output) {
+    if (data == nullptr || output == nullptr) return -1;
+    try {
+        *output = TsInfoForTestResult{};
+        AMTContext ctx;
+        TsInfoParser parser(ctx);
+        constexpr size_t TS_PACKET_LENGTH = 188;
+        for (size_t pos = 0; pos + TS_PACKET_LENGTH <= length; pos += TS_PACKET_LENGTH) {
+            TsPacket packet(const_cast<uint8_t*>(data + pos));
+            if (packet.parse()) {
+                parser.inputTsPacket((int64_t)(pos / TS_PACKET_LENGTH), packet);
+            }
+        }
+        output->hasServiceInfo = parser.hasServiceInfo() ? 1 : 0;
+        const auto& services = parser.getServiceList();
+        output->serviceCount = (int)services.size();
+        if (!services.empty()) {
+            output->serviceId = services[0].serviceId;
+            output->providerNameLength = (int)services[0].provider_utf8.size();
+            output->serviceNameLength = (int)services[0].name_utf8.size();
+        }
+        if (parser.getNumPrograms() > 0) {
+            const auto& content = parser.getContent(0);
+            output->eventNameLength = (int)content.eventName_utf8.size();
+            output->eventTextLength = (int)content.text_utf8.size();
+            output->nibbleCount = (int)content.nibbles.size();
+            if (!content.nibbles.empty()) {
+                output->nibbleLevel1 = content.nibbles[0].content_nibble_level_1;
+                output->nibbleLevel2 = content.nibbles[0].content_nibble_level_2;
+            }
+        }
+        parser.getTime().getDay(output->timeValues[0], output->timeValues[1], output->timeValues[2]);
+        parser.getTime().getTime(output->timeValues[3], output->timeValues[4], output->timeValues[5]);
+        parser.getStartTime().getTime(output->startValues[0], output->startValues[1], output->startValues[2]);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
 extern "C" int DecodeAribStringForTest(const uint8_t* data, size_t length,
     wchar_t* output, size_t outputCapacity, size_t* outputLength) {
     constexpr int RESULT_INVALID = -1;
