@@ -20,6 +20,7 @@ TsInfoParser::TsInfoParser(AMTContext& ctx)
     AddConstantHandler(0x0026); // M-EIT
     AddConstantHandler(0x0027); // L-EIT
     AddConstantHandler(0x0014); // TDT/TOT
+    AddConstantHandler(0x001F); // SIT (パーシャルTS)
 }
 
 void TsInfoParser::inputTsPacket(int64_t clock, TsPacket packet) {
@@ -116,6 +117,11 @@ void TsInfoParser::onPsiUpdated(int pid, PsiSection section) {
     case 0x73: // TOT
         if (pid == 0x0014) {
             onTOT(section);
+        }
+        break;
+    case 0x7F: // SIT (パーシャルTS)
+        if (pid == 0x001F) {
+            onSIT(section);
         }
         break;
     }
@@ -249,54 +255,117 @@ void TsInfoParser::onSDT(PsiSection section) {
     }
 }
 
+void TsInfoParser::applyEventInfo(ProgramItem* item, MemoryChunk descriptor) {
+    auto descs = ParseDescriptors(descriptor);
+    ContentInfo info;
+    for (int i = 0; i < (int)descs.size(); i++) {
+        if (descs[i].tag() == 0x4D) { // 短形式イベント記述子
+            ShortEventDescriptor seventdesc(descs[i]);
+            if (seventdesc.parse()) {
+                info.eventName = GetAribString(seventdesc.event_name());
+                info.text = GetAribString(seventdesc.text());
+                // UTF-8に変換
+                info.eventName_utf8 = wstring_to_string(info.eventName, CP_UTF8);
+                info.text_utf8 = wstring_to_string(info.text, CP_UTF8);
+            }
+        } else if (descs[i].tag() == 0x54) { // コンテント記述子
+            ContentDescriptor contentdesc(descs[i]);
+            if (contentdesc.parse()) {
+                int num = contentdesc.numElems();
+                for (int i = 0; i < num; i++) {
+                    auto data_i = contentdesc.get(i);
+                    ContentNibbles data;
+                    data.content_nibble_level_1 = data_i.content_nibble_level_1();
+                    data.content_nibble_level_2 = data_i.content_nibble_level_2();
+                    data.user_nibble_1 = data_i.user_nibble_1();
+                    data.user_nibble_2 = data_i.user_nibble_2();
+                    info.nibbles.push_back(data);
+                }
+            }
+        }
+    }
+    // 同じPIDのプログラムは全て上書き
+    for (int i = 0; i < (int)programList.size(); i++) {
+        if (programList[i].videoPid == item->videoPid) {
+            programList[i].contentInfo = info;
+            programList[i].contentInfo.serviceId = programList[i].programId;
+            programList[i].eventOK = true;
+        }
+    }
+}
+
 void TsInfoParser::onEIT(PsiSection section) {
     EIT eit(section);
     if (section.current_next_indicator() && eit.parse() && eit.check() &&
         section.section_number() == 0) // 現在の番組のみ
     {
         ProgramItem* item = getProgramItem(eit.service_id());
-        if (item != nullptr) {
-            if (eit.numElems() > 0) {
-                auto elem = eit.get(0);
-                startTime = elem.start_time();
-                auto descs = ParseDescriptors(elem.descriptor());
-                ContentInfo info;
-                for (int i = 0; i < (int)descs.size(); i++) {
-                    if (descs[i].tag() == 0x4D) { // 短形式イベント記述子
-                        ShortEventDescriptor seventdesc(descs[i]);
-                        if (seventdesc.parse()) {
-                            info.eventName = GetAribString(seventdesc.event_name());
-                            info.text = GetAribString(seventdesc.text());
-                            // UTF-8に変換
-                            info.eventName_utf8 = wstring_to_string(info.eventName, CP_UTF8);
-                            info.text_utf8 = wstring_to_string(info.text, CP_UTF8);
-                        }
-                    } else if (descs[i].tag() == 0x54) { // コンテント記述子
-                        ContentDescriptor contentdesc(descs[i]);
-                        if (contentdesc.parse()) {
-                            int num = contentdesc.numElems();
-                            for (int i = 0; i < num; i++) {
-                                auto data_i = contentdesc.get(i);
-                                ContentNibbles data;
-                                data.content_nibble_level_1 = data_i.content_nibble_level_1();
-                                data.content_nibble_level_2 = data_i.content_nibble_level_2();
-                                data.user_nibble_1 = data_i.user_nibble_1();
-                                data.user_nibble_2 = data_i.user_nibble_2();
-                                info.nibbles.push_back(data);
-                            }
-                        }
-                    }
+        if (item != nullptr && eit.numElems() > 0) {
+            auto elem = eit.get(0);
+            startTime = elem.start_time();
+            applyEventInfo(item, elem.descriptor());
+        }
+    }
+}
+
+void TsInfoParser::onSIT(PsiSection section) {
+    // BDにBDAV形式で記録された録画 (パーシャルTS) はSDT・EIT・TOTを含まないため、
+    // サービス情報・番組情報・現在時刻をSITの記述子から取得する
+    SIT sit(section);
+    if (!section.current_next_indicator() || !sit.parse() || !sit.check()) {
+        return;
+    }
+    // 現在時刻は伝送情報のループのパーシャルトランスポートストリームタイム記述子を優先する
+    JSTTime jstTime;
+    for (auto desc : ParseDescriptors(sit.transmissionDescriptor())) {
+        if (desc.tag() != 0xC3) continue;
+        PartialTSTimeDescriptor timeDesc(desc);
+        if (timeDesc.parse() && timeDesc.jstTime.time != 0) {
+            jstTime = timeDesc.jstTime;
+            break;
+        }
+    }
+    std::vector<ServiceInfo> services;
+    for (int i = 0; i < sit.numElems(); i++) {
+        auto elem = sit.get(i);
+        ServiceInfo info;
+        info.serviceId = elem.service_id();
+        for (auto desc : ParseDescriptors(elem.descriptor())) {
+            if (desc.tag() == 0x48) { // サービス記述子
+                ServiceDescriptor servicedesc(desc);
+                if (servicedesc.parse()) {
+                    info.provider = GetAribString(servicedesc.service_provider_name());
+                    info.name = GetAribString(servicedesc.service_name());
+                    // UTF-8に変換
+                    info.provider_utf8 = wstring_to_string(info.provider, CP_UTF8);
+                    info.name_utf8 = wstring_to_string(info.name, CP_UTF8);
                 }
-                // 同じPIDのプログラムは全て上書き
-                for (int i = 0; i < (int)programList.size(); i++) {
-                    if (programList[i].videoPid == item->videoPid) {
-                        programList[i].contentInfo = info;
-                        programList[i].contentInfo.serviceId = programList[i].programId;
-                        programList[i].eventOK = true;
+            } else if (desc.tag() == 0xC3) { // パーシャルトランスポートストリームタイム記述子
+                PartialTSTimeDescriptor timeDesc(desc);
+                if (timeDesc.parse()) {
+                    if (timeDesc.eventStartTime.time != 0) {
+                        startTime = timeDesc.eventStartTime;
+                    }
+                    if (jstTime.time == 0 && timeDesc.jstTime.time != 0) {
+                        jstTime = timeDesc.jstTime;
                     }
                 }
             }
         }
+        services.push_back(info);
+        // 番組情報はEIT[p/f]の現在の番組と同じ記述子で伝送される
+        ProgramItem* item = getProgramItem(elem.service_id());
+        if (item != nullptr) {
+            applyEventInfo(item, elem.descriptor());
+        }
+    }
+    if (!services.empty() && !serviceOK) {
+        serviceList = services;
+        serviceOK = true;
+    }
+    if (jstTime.time != 0) {
+        time = jstTime;
+        timeOK = true;
     }
 }
 
@@ -507,12 +576,12 @@ int TsInfo::ReadTS(File& srcfile) {
         readBytes = srcfile.read(buffer);
         packetParser.inputTS(MemoryChunk(buffer.data, readBytes));
         if (parser.isOK()) return 0;
-        // EITが1つでも取得でき、かつServiceInfo(TDT/TOT, SDT)があるなら成功とする
+        // EIT/SITが1つでも取得でき、かつServiceInfo(TDT/TOT/SIT, SDT/SIT)があるなら成功とする
         if (parser.hasServiceInfo() && parser.getStartTime().time != 0) return 0;
         totalRead += readBytes;
     } while (readBytes == buffer.length && totalRead < MAX_BYTES);
     if (parser.isProgramOK()) {
-        // EIT(start_time)未取得なら「再試行を促すコード(3)」を返す
+        // EIT/SIT(start_time)未取得なら「再試行を促すコード(3)」を返す
         if (parser.getStartTime().time == 0) return 3;
         return 0;
     }

@@ -153,6 +153,11 @@ private:
 
     void onEIT(PsiSection section);
 
+    void onSIT(PsiSection section);
+
+    // EIT/SITの記述子からイベント情報を取り出してプログラムへ反映する
+    void applyEventInfo(ProgramItem* item, MemoryChunk descriptor);
+
     void onTDT(PsiSection section);
 
     void onTOT(PsiSection section);

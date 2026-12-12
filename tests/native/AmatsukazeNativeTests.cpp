@@ -3533,6 +3533,185 @@ bool TestTsAudioComponent(tstring& diagnostic) {
     return true;
 }
 
+
+// パーシャルトランスポートストリームタイム記述子 (0xC3)
+// startMjd<0ならイベント開始時刻は未記述、jstHour<0ならJST_timeは含めない
+std::vector<uint8_t> PartialTsTime(int startMjd, int startHour, int startMinute, int startSecond,
+    int offsetSecond, bool offsetSubtract, int jstMjd, int jstHour, int jstMinute, int jstSecond) {
+    auto bcd = [](int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); };
+    std::vector<uint8_t> descriptor = { 0xC3, 0x00, 0x00 }; // tag, length, event_version_number
+    if (startMjd < 0) {
+        descriptor.insert(descriptor.end(), 8, 0xFF); // 開始時刻と継続時間は未記述
+    } else {
+        descriptor.insert(descriptor.end(), {
+            (uint8_t)(startMjd >> 8), (uint8_t)startMjd, bcd(startHour), bcd(startMinute), bcd(startSecond),
+            0x01, 0x00, 0x00, // duration 01:00:00
+        });
+    }
+    descriptor.insert(descriptor.end(), { 0x00, 0x00, bcd(offsetSecond) }); // offset
+    // reserved(5) + offset_flag + other_descriptor_status + JST_time_flag
+    descriptor.push_back((uint8_t)(0xF8 | (offsetSubtract ? 0x04 : 0) | (jstHour >= 0 ? 0x01 : 0)));
+    if (jstHour >= 0) {
+        descriptor.insert(descriptor.end(), {
+            (uint8_t)(jstMjd >> 8), (uint8_t)jstMjd, bcd(jstHour), bcd(jstMinute), bcd(jstSecond),
+        });
+    }
+    descriptor[1] = (uint8_t)(descriptor.size() - 2);
+    return descriptor;
+}
+
+// SITセクション。伝送情報のループと、1サービスのループを持つ
+std::vector<uint8_t> MakeSit(int serviceId,
+    const std::vector<uint8_t>& transmissionDescriptors,
+    const std::vector<uint8_t>& serviceDescriptors) {
+    std::vector<uint8_t> body;
+    AppendPid(body, 0xF0, (int)transmissionDescriptors.size());
+    body.insert(body.end(), transmissionDescriptors.begin(), transmissionDescriptors.end());
+    body.push_back((uint8_t)(serviceId >> 8));
+    body.push_back((uint8_t)serviceId);
+    AppendPid(body, 0x80, (int)serviceDescriptors.size()); // reserved + running_status=0 + loop length
+    body.insert(body.end(), serviceDescriptors.begin(), serviceDescriptors.end());
+    auto section = MakeLongSection(0x7F, 0xFFFF, 0, body);
+    section[1] |= 0x40; // SITのsection_syntax_indicator以降の予約ビットはすべて1
+    const CRC32 crc;
+    write32(section.data() + section.size() - 4, crc.calc(section.data(), (int)section.size() - 4, 0xFFFFFFFFu));
+    return section;
+}
+
+// 188バイトのパケット列をBDAV形式 (4バイトのTP_extra_header付き192バイト単位) にする
+std::vector<uint8_t> WrapBdavPackets(const std::vector<uint8_t>& tsPackets) {
+    std::vector<uint8_t> m2ts;
+    for (size_t pos = 0; pos + TS_PACKET_SIZE <= tsPackets.size(); pos += TS_PACKET_SIZE) {
+        m2ts.insert(m2ts.end(), { 0xC3, 0xBE, 0x58, 0xCD }); // TP_extra_header
+        m2ts.insert(m2ts.end(), tsPackets.begin() + pos, tsPackets.begin() + pos + TS_PACKET_SIZE);
+    }
+    return m2ts;
+}
+
+// BD録画のパーシャルTS (m2ts) はSDT・EIT・TOTを含まず、
+// 番組情報と現在時刻がSITで伝送される。192バイト単位でも188バイト単位でも同じに処理できること
+bool TestPartialTs(tstring& diagnostic) {
+    constexpr int TSID = 0x7FE0;
+    constexpr int SID = 0x0400;
+    constexpr int PMT_PID = 0x01F0;
+    constexpr int SIT_PID = 0x001F;
+    constexpr int PCR_PID = 0x01FF;
+    constexpr int VIDEO_PID = 0x0100;
+    constexpr int AUDIO_PID = 0x0110;
+    constexpr int CAPTION_PID = 0x0130;
+    constexpr int MJD_2026_10_05 = 61318;
+    constexpr int LANGUAGE_JPN = 0x6A706E;
+    const std::vector<uint8_t> payload(300, 0xAB);
+    const std::vector<PmtStream> streams = {
+        { 0x02, VIDEO_PID, StreamIdentifier(0x00) },
+        { 0x0F, AUDIO_PID, StreamIdentifier(0x10) },
+        { 0x06, CAPTION_PID, StreamIdentifier(0x30) },
+    };
+    // サービス記述子・短形式イベント記述子・コンテント記述子 (EIT/SDTと同じ形式)
+    const std::vector<uint8_t> serviceDescriptor = {
+        0x48, 0x12, 0x01, 0x08, 'P', 'r', 'o', 'v', 'i', 'd', 'e', 'r',
+        0x07, 'S', 'e', 'r', 'v', 'i', 'c', 'e',
+    };
+    const std::vector<uint8_t> shortEventDescriptor = {
+        0x4D, 0x18, 'j', 'p', 'n', 0x0A, 'T', 'e', 's', 't', ' ', 'E', 'v', 'e', 'n', 't',
+        0x09, 'T', 'e', 's', 't', ' ', 't', 'e', 'x', 't',
+    };
+    const std::vector<uint8_t> contentDescriptor = { 0x54, 0x02, 0x87, 0xFF };
+    auto makeSit = [&](int jstMinute) {
+        return MakeSit(SID,
+            // 伝送情報のループは現在時刻だけを持つ
+            PartialTsTime(-1, 0, 0, 0, 0, false, MJD_2026_10_05, 22, jstMinute, 30),
+            Concat({
+                // 開始時刻21:59:30にオフセット30秒を加えると22:00:00になる
+                PartialTsTime(MJD_2026_10_05, 21, 59, 30, 30, false, MJD_2026_10_05, 22, jstMinute, 0),
+                serviceDescriptor, shortEventDescriptor, contentDescriptor,
+                AudioComponent(0x10, true, false, "jpn"),
+            }));
+    };
+
+    TsStreamBuilder ts;
+    ts.addSection(0x0000, MakePat(TSID, { { 0, SIT_PID }, { SID, PMT_PID } }));
+    ts.addSection(PMT_PID, MakePmt(SID, 0, PCR_PID, streams));
+    const int64_t sitClock = ts.packetCount();
+    ts.addSection(SIT_PID, makeSit(15));
+    const int64_t videoClock = ts.packetCount();
+    ts.addPayload(VIDEO_PID, payload);
+    const int64_t audioClock = ts.packetCount();
+    ts.addPayload(AUDIO_PID, payload);
+    ts.addPayload(CAPTION_PID, payload);
+    const int64_t sit2Clock = ts.packetCount();
+    ts.addSection(SIT_PID, makeSit(16));
+    const int64_t audio2Clock = ts.packetCount();
+    ts.addPayload(AUDIO_PID, payload);
+    // 同期探索のため末尾に8パケット以上の空パケットを置く
+    for (int i = 0; i < 8; i++) ts.addPayload(0x1FFF, std::vector<uint8_t>(TS_PAYLOAD_SIZE, 0xFF));
+
+    using E = TsSelectorEventForTest;
+    const int audioFlags = 1 | 2; // 有効 + 主音声
+    const std::vector<E> expected = {
+        TsEvent(TS_SELECTOR_EVENT_PID_SELECT, -1, -1, -1, { TSID, 1, SID }),
+        TsEvent(TS_SELECTOR_EVENT_PMT_UPDATED, -1, -1, -1, { PCR_PID }),
+        // 現在時刻はSITの伝送情報のループから取る
+        // (PID表の通知は映像パケット到着時なので、それより先に来る)
+        TsEvent(TS_SELECTOR_EVENT_TIME, -1, -1, sitClock, { 2026, 10, 5, 22, 15, 30 }),
+        TsEvent(TS_SELECTOR_EVENT_PID_TABLE, -1, -1, -1, { 0x02, VIDEO_PID, 1, AUDIO_PID, -1, CAPTION_PID }),
+        TsEvent(TS_SELECTOR_EVENT_VIDEO_PACKET, VIDEO_PID, -1, videoClock, { 1, 0 }),
+        TsEvent(TS_SELECTOR_EVENT_VIDEO_PACKET, VIDEO_PID, -1, videoClock + 1, { 0, 1 }),
+        // 音声コンポーネント情報もSITから取る
+        TsEvent(TS_SELECTOR_EVENT_AUDIO_PACKET, AUDIO_PID, 0, audioClock, { 1, 0, audioFlags, LANGUAGE_JPN, 0 }),
+        TsEvent(TS_SELECTOR_EVENT_AUDIO_PACKET, AUDIO_PID, 0, audioClock + 1, { 0, 1, audioFlags, LANGUAGE_JPN, 0 }),
+        TsEvent(TS_SELECTOR_EVENT_CAPTION_PACKET, CAPTION_PID, -1, audioClock + 2, { 1, 0 }),
+        TsEvent(TS_SELECTOR_EVENT_CAPTION_PACKET, CAPTION_PID, -1, audioClock + 3, { 0, 1 }),
+        TsEvent(TS_SELECTOR_EVENT_TIME, -1, -1, sit2Clock, { 2026, 10, 5, 22, 16, 30 }),
+        TsEvent(TS_SELECTOR_EVENT_AUDIO_PACKET, AUDIO_PID, 0, audio2Clock, { 1, 2, audioFlags, LANGUAGE_JPN, 0 }),
+        TsEvent(TS_SELECTOR_EVENT_AUDIO_PACKET, AUDIO_PID, 0, audio2Clock + 1, { 0, 3, audioFlags, LANGUAGE_JPN, 0 }),
+    };
+    const auto m2ts = WrapBdavPackets(ts.bytes);
+    std::vector<uint8_t> m2tsWithGarbage = { 0x47, 0x00, 0x11, 0x47, 0x22, 0x33, 0x44 };
+    m2tsWithGarbage.insert(m2tsWithGarbage.end(), m2ts.begin(), m2ts.end());
+    struct Case { const TCHAR* name; const std::vector<uint8_t>* stream; size_t chunkSize; };
+    const Case cases[] = {
+        { _T("188バイト単位のパーシャルTS"), &ts.bytes, ts.bytes.size() },
+        { _T("m2ts一括入力"), &m2ts, m2ts.size() },
+        { _T("m2ts分割入力"), &m2ts, 97 },
+        { _T("m2tsパケット境界で分割"), &m2ts, 192 },
+        { _T("ゴミ付きm2ts分割入力"), &m2tsWithGarbage, 97 },
+    };
+    for (const auto& testCase : cases) {
+        std::vector<E> events;
+        if (!ParseTs(*testCase.stream, testCase.chunkSize, 0, events, diagnostic)) return false;
+        if (!ExpectTsEvents(events, expected, testCase.name, diagnostic)) return false;
+    }
+
+    // TsInfo側でもSITからサービス・番組・開始時刻・現在時刻が取れること
+    AMTContext ctx;
+    TsInfoParser parser(ctx);
+    for (size_t pos = 0; pos + TS_PACKET_SIZE <= ts.bytes.size(); pos += TS_PACKET_SIZE) {
+        TsPacket packet(const_cast<uint8_t*>(ts.bytes.data() + pos));
+        if (packet.parse()) {
+            parser.inputTsPacket((int64_t)(pos / TS_PACKET_SIZE), packet);
+        }
+    }
+    int year, month, day, hour, minute, second;
+    parser.getTime().getDay(year, month, day);
+    parser.getTime().getTime(hour, minute, second);
+    int startHour, startMinute, startSecond;
+    parser.getStartTime().getTime(startHour, startMinute, startSecond);
+    const auto& services = parser.getServiceList();
+    const auto& content = parser.getContent(0);
+    const bool ok = parser.hasServiceInfo()
+        && services.size() == 1 && services[0].serviceId == SID
+        && !services[0].name_utf8.empty() && !services[0].provider_utf8.empty()
+        && !content.eventName_utf8.empty() && !content.text_utf8.empty()
+        && content.nibbles.size() == 1
+        && content.nibbles[0].content_nibble_level_1 == 8
+        && content.nibbles[0].content_nibble_level_2 == 7
+        && year == 2026 && month == 10 && day == 5
+        && hour == 22 && minute == 16 && second == 30
+        && startHour == 22 && startMinute == 0 && startSecond == 0;
+    return Expect(ok, _T("SITからサービス・番組情報を取得できません"), diagnostic);
+}
+
 bool TestAudioTrackMetadata(tstring& diagnostic) {
     constexpr int LANGUAGE_JPN = 0x6A706E;
     constexpr int LANGUAGE_ENG = 0x656E67;
@@ -4582,6 +4761,7 @@ constexpr TestCase TEST_CASES[] = {
     { _T("audio_builder_merge_convert"), TestAudioBuilderMergeConvert },
     { _T("ts_selector"), TestTsSelector },
     { _T("ts_audio_component"), TestTsAudioComponent },
+    { _T("partial_ts_m2ts"), TestPartialTs },
     { _T("audio_track_metadata"), TestAudioTrackMetadata },
     { _T("arib_string"), TestAribString },
     { _T("logo_file"), TestLogoFile },

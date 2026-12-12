@@ -154,9 +154,15 @@ protected:
 private:
     AutoBuffer buffer;
     bool syncOK;
+    // ファイル上のパケット単位の長さ (188 / 192 / 204)。
+    // 192/204の場合は同期バイトから始まる188バイトだけをTSパケットとして出力する
+    int packetLength;
 
-    // numPacket個分のパケットの同期バイトが合っているかチェック
-    bool checkSyncByte(uint8_t* ptr, int numPacket);
+    // stride間隔でnumPacket個分のパケットの同期バイトが合っているかチェック
+    bool checkSyncByte(uint8_t* ptr, int numPacket, int stride);
+
+    // バッファ先頭から同期が取れるパケット長を判定する (取れなければ0)
+    int detectPacketLength(int numPacket);
 
     // 「先頭と次のパケットの同期バイトを見て合っていれば出力」を繰り返す
     void outPackets();
@@ -511,6 +517,62 @@ private:
     std::vector<EITElement> elems;
 };
 
+// パーシャルトランスポートストリームタイム記述子 (0xC3)
+// SITのサービスのループではイベントの開始時刻と継続時間を、
+// 伝送情報のループでは現在時刻 (JST_time) だけを記述する
+struct PartialTSTimeDescriptor {
+    PartialTSTimeDescriptor(Descriptor desc);
+
+    bool parse();
+
+    // オフセット時間を適用したイベント開始時刻 (記述がなければtime=0)
+    JSTTime eventStartTime;
+    // オフセット時間を適用した現在時刻 (記述がなければtime=0)
+    JSTTime jstTime;
+
+private:
+    Descriptor desc;
+};
+
+struct SITElement {
+
+    SITElement(uint8_t* ptr);
+
+    uint16_t service_id();
+    uint8_t running_status();
+    uint16_t descriptor_loop_length();
+    MemoryChunk descriptor();
+    int size();
+
+private:
+    uint8_t* ptr;
+};
+
+// SIT (Selection Information Table)
+// BDにBDAV形式で記録された録画 (パーシャルTS) はSDT・EIT・TOTを含まず、
+// サービスとイベントの情報と現在時刻をSITの記述子で伝送する
+struct SIT {
+
+    SIT(PsiSection section);
+
+    // 伝送情報のループの記述子
+    MemoryChunk transmissionDescriptor();
+
+    bool parse();
+
+    bool check() const;
+
+    int numElems() const;
+
+    SITElement get(int i) const;
+
+private:
+    PsiSection section;
+    MemoryChunk payload_;
+    MemoryChunk transmissionDescriptor_;
+    std::vector<SITElement> elems;
+};
+
 class PsiParser : public AMTObject, public TsPacketHandler {
 public:
     PsiParser(AMTContext& ctx);
@@ -646,6 +708,12 @@ private:
         EITDelegator(AMTContext& ctx, TsPacketSelector& this_);
         void onPsiSection(int64_t clock, PsiSection section) override;
     };
+    class SITDelegator : public PsiUpdatedDetector {
+        TsPacketSelector& this_;
+    public:
+        SITDelegator(AMTContext& ctx, TsPacketSelector& this_);
+        virtual void onTableUpdated(int64_t clock, PsiSection section);
+    };
     class VideoDelegator : public TsPacketHandler {
         TsPacketSelector& this_;
     public:
@@ -682,6 +750,7 @@ private:
     EITDelegator PsiParserHEIT;
     EITDelegator PsiParserMEIT;
     EITDelegator PsiParserLEIT;
+    SITDelegator PsiParserSIT;
     std::map<int, AudioComponentInfo> audioComponents;
     int pmtPid;
     VideoDelegator videoDelegator;
@@ -706,6 +775,11 @@ private:
     void onTdtUpdated(int64_t clock, PsiSection section);
 
     void onEitUpdated(PsiSection section);
+
+    void onSitUpdated(int64_t clock, PsiSection section);
+
+    // EIT/SITの音声コンポーネント記述子から得た情報を反映する
+    void updateAudioComponents(std::map<int, AudioComponentInfo> components);
 
     void onVideoPacket(int64_t clock, TsPacket packet);
 

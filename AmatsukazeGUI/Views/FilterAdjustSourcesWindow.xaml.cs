@@ -70,14 +70,15 @@ namespace Amatsukaze.Views
 
         private void Browse(object sender, RoutedEventArgs e)
         {
-            var dialog = new OpenFileDialog { Filter = "TSファイル (*.ts)|*.ts", CheckFileExists = true };
+            var dialog = new OpenFileDialog { Filter = "TSファイル (*.ts;*.m2ts)|*.ts;*.m2ts", CheckFileExists = true };
             if (dialog.ShowDialog(this) == true)
                 InputPath.Text = dialog.FileName;
         }
 
         private static string GetDroppedTs(DragEventArgs e) =>
             e.Data.GetData(DataFormats.FileDrop) is string[] { Length: 1 } files &&
-            string.Equals(Path.GetExtension(files[0]), ".ts", StringComparison.OrdinalIgnoreCase) ? files[0] : null;
+            (string.Equals(Path.GetExtension(files[0]), ".ts", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(Path.GetExtension(files[0]), ".m2ts", StringComparison.OrdinalIgnoreCase)) ? files[0] : null;
 
         private void PreviewInputDragOver(object sender, DragEventArgs e)
         {
@@ -100,7 +101,9 @@ namespace Amatsukaze.Views
                 return;
 
             var input = InputPath.Text.Trim();
-            if (!Path.IsPathFullyQualified(input) || !string.Equals(Path.GetExtension(input), ".ts", StringComparison.OrdinalIgnoreCase))
+            if (!Path.IsPathFullyQualified(input) ||
+                !(string.Equals(Path.GetExtension(input), ".ts", StringComparison.OrdinalIgnoreCase) ||
+                  string.Equals(Path.GetExtension(input), ".m2ts", StringComparison.OrdinalIgnoreCase)))
             {
                 Status.Text = "入力TSファイルのフルパスを指定してください。";
                 return;

@@ -456,7 +456,7 @@ namespace Amatsukaze.Server
                     .Where(s =>
                     {
                         string lower = s.ToLower();
-                        return lower.EndsWith(".ts") || lower.EndsWith(".m2t");
+                        return lower.EndsWith(".ts") || lower.EndsWith(".m2t") || lower.EndsWith(".m2ts");
                     })
                     .Select(f => new AddQueueItem() { Path = f }))
                     .Where(f => !ignoreSet.Contains(f.Path)).ToList();

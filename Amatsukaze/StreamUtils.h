@@ -25,7 +25,11 @@ enum {
     TS_SYNC_BYTE = 0x47,
 
     TS_PACKET_LENGTH = 188,
+    // BDAV形式のm2ts (パーシャルTS) は188バイトのTSパケットの前に
+    // 4バイトのTP_extra_headerが付いた192バイト単位で記録される
     TS_PACKET_LENGTH2 = 192,
+    // 188バイトのTSパケットの後ろに16バイトの誤り訂正符号が付いた形式
+    TS_PACKET_LENGTH3 = 204,
 
     MAX_PID = 0x1FFF,
 

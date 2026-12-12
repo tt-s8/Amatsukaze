@@ -238,7 +238,8 @@ void PESPacket::writeTimeStamp(uint8_t* ptr, int64_t TS) {
 }
 TsPacketParser::TsPacketParser(AMTContext& ctx)
     : AMTObject(ctx)
-    , syncOK(false) {}
+    , syncOK(false)
+    , packetLength(TS_PACKET_LENGTH) {}
 
 /** @brief TSデータを入力 */
 void TsPacketParser::inputTS(MemoryChunk data) {
@@ -250,9 +251,19 @@ void TsPacketParser::inputTS(MemoryChunk data) {
     }
     while (buffer.size() >= CHECK_PACKET_NUM * TS_PACKET_LENGTH) {
         // チェックするのに十分な量がある
-        if (checkSyncByte(buffer.ptr(), CHECK_PACKET_NUM)) {
+        // 192/204バイト単位の場合は、判定に必要な量が188バイト単位より多い
+        const int detected = detectPacketLength(CHECK_PACKET_NUM);
+        if (detected != 0) {
+            packetLength = detected;
             syncOK = true;
             outPackets();
+        } else if (buffer.ptr()[0] == TS_SYNC_BYTE &&
+            (checkSyncByte(buffer.ptr(),
+                (int)(buffer.size() - 1) / TS_PACKET_LENGTH2 + 1, TS_PACKET_LENGTH2) ||
+             checkSyncByte(buffer.ptr(),
+                (int)(buffer.size() - 1) / TS_PACKET_LENGTH3 + 1, TS_PACKET_LENGTH3))) {
+            // 192/204バイト単位の同期が取れている可能性があるが、判定にはデータが足りない
+            break;
         } else {
             // ダメだったので1バイトスキップ
             syncOK = false;
@@ -264,11 +275,23 @@ void TsPacketParser::inputTS(MemoryChunk data) {
 /** @brief 内部バッファをフラッシュ */
 void TsPacketParser::flush() {
     while (buffer.size() >= TS_PACKET_LENGTH) {
+        if (!syncOK) {
+            // 残りのデータで判定できる範囲でパケット長を決める
+            const int detected = detectPacketLength(CHECK_PACKET_NUM);
+            if (detected != 0) {
+                packetLength = detected;
+                syncOK = true;
+            }
+        }
         // 先頭パケットの同期コードが合っていれば出力する
-        if (checkSyncByte(buffer.ptr(), 1)) {
+        if (buffer.ptr()[0] == TS_SYNC_BYTE) {
             checkAndOutPacket(MemoryChunk(buffer.ptr(), TS_PACKET_LENGTH));
-            buffer.trimHead(TS_PACKET_LENGTH);
+            // onTsPacketでresetが呼ばれるかもしれないので注意
+            if (buffer.size() == 0) break;
+            // 末尾のパケットが途中で切れている場合は残りを捨てる
+            buffer.trimHead(std::min<size_t>(packetLength, buffer.size()));
         } else {
+            syncOK = false;
             buffer.trimHead(1);
         }
     }
@@ -278,25 +301,46 @@ void TsPacketParser::flush() {
 void TsPacketParser::reset() {
     buffer.clear();
     syncOK = false;
+    packetLength = TS_PACKET_LENGTH;
 }
 
-// numPacket個分のパケットの同期バイトが合っているかチェック
-bool TsPacketParser::checkSyncByte(uint8_t* ptr, int numPacket) {
+// stride間隔でnumPacket個分のパケットの同期バイトが合っているかチェック
+bool TsPacketParser::checkSyncByte(uint8_t* ptr, int numPacket, int stride) {
     for (int i = 0; i < numPacket; i++) {
-        if (ptr[TS_PACKET_LENGTH * i] != TS_SYNC_BYTE) {
+        if (ptr[stride * i] != TS_SYNC_BYTE) {
             return false;
         }
     }
     return true;
 }
 
+// バッファ先頭から同期が取れるパケット長を判定する
+// 188バイト単位を優先し、通常のTSの判定結果を変えない
+int TsPacketParser::detectPacketLength(int numPacket) {
+    for (const int length : { TS_PACKET_LENGTH, TS_PACKET_LENGTH2, TS_PACKET_LENGTH3 }) {
+        // バッファにある範囲で確認できるパケット数までで判定する
+        const int checkNum = std::min(numPacket,
+            (int)(buffer.size() - 1) / length + 1);
+        if (checkNum >= 2 && checkSyncByte(buffer.ptr(), checkNum, length)) {
+            return length;
+        }
+    }
+    return 0;
+}
+
 // 「先頭と次のパケットの同期バイトを見て合っていれば出力」を繰り返す
+// 192バイト単位 (m2ts) では同期バイトから始まる188バイトがTSパケットで、
+// 次の同期バイトまでの4バイトは次のパケットのTP_extra_headerになる
 void TsPacketParser::outPackets() {
-    while (buffer.size() >= 2 * TS_PACKET_LENGTH &&
-        checkSyncByte(buffer.ptr(), 2)) {
+    while (buffer.size() >= (size_t)(packetLength + TS_PACKET_LENGTH) &&
+        checkSyncByte(buffer.ptr(), 2, packetLength)) {
         checkAndOutPacket(MemoryChunk(buffer.ptr(), TS_PACKET_LENGTH));
         // onTsPacketでresetが呼ばれるかもしれないので注意
-        buffer.trimHead(TS_PACKET_LENGTH);
+        if (buffer.size() == 0) break;
+        buffer.trimHead(packetLength);
+    }
+    if (buffer.size() >= TS_PACKET_LENGTH && buffer.ptr()[0] != TS_SYNC_BYTE) {
+        syncOK = false;
     }
 }
 
@@ -721,6 +765,99 @@ int EIT::numElems() const {
 EITElement EIT::get(int i) const {
     return elems[i];
 }
+
+namespace {
+// MJD+BCD形式の時刻にオフセット時間 (BCDの時分秒) を加減する
+JSTTime applyTimeOffset(JSTTime time, int32_t offsetBcd, bool subtract) {
+    auto bcdToSeconds = [](int32_t bcd) {
+        const int h = ((bcd >> 20) & 0xF) * 10 + ((bcd >> 16) & 0xF);
+        const int m = ((bcd >> 12) & 0xF) * 10 + ((bcd >> 8) & 0xF);
+        const int s = ((bcd >> 4) & 0xF) * 10 + (bcd & 0xF);
+        return h * 3600 + m * 60 + s;
+    };
+    const int64_t offset = bcdToSeconds(offsetBcd);
+    if (offset == 0) return time;
+    const int64_t total = (int64_t)bsm(time.time, 24, 16) * 86400
+        + bcdToSeconds((int32_t)bsm(time.time, 0, 24))
+        + (subtract ? -offset : offset);
+    const int64_t day = total / 86400;
+    const int64_t sec = total % 86400;
+    auto toBcd = [](int64_t v) { return (uint64_t)((v / 10) << 4 | (v % 10)); };
+    const uint64_t bcd = (toBcd(sec / 3600) << 16) | (toBcd(sec / 60 % 60) << 8) | toBcd(sec % 60);
+    return JSTTime(((uint64_t)(day & 0xFFFF) << 24) | bcd);
+}
+}
+
+PartialTSTimeDescriptor::PartialTSTimeDescriptor(Descriptor desc) : desc(desc) {}
+
+bool PartialTSTimeDescriptor::parse() {
+    // event_version_number(8) + event_start_time(40) + duration(24) + offset(24) + flags(8)
+    constexpr int minimumLength = 13;
+    const auto payload = desc.payload();
+    if ((int)payload.length < minimumLength) return false;
+    const int32_t offset = read24(&payload.data[9]);
+    const bool offsetFlag = (payload.data[12] & 0x04) != 0;
+    const bool jstTimeFlag = (payload.data[12] & 0x01) != 0;
+    const JSTTime startTime = read40(&payload.data[1]);
+    // すべてのビットが1の場合は未記述
+    if (startTime.time != ((1ULL << 40) - 1)) {
+        eventStartTime = applyTimeOffset(startTime, offset, offsetFlag);
+    }
+    if (jstTimeFlag) {
+        if ((int)payload.length < minimumLength + 5) return false;
+        const JSTTime jst = read40(&payload.data[13]);
+        if (jst.time != ((1ULL << 40) - 1)) {
+            jstTime = applyTimeOffset(jst, offset, offsetFlag);
+        }
+    }
+    return true;
+}
+
+SITElement::SITElement(uint8_t* ptr) : ptr(ptr) {}
+
+uint16_t SITElement::service_id() { return read16(&ptr[0]); }
+uint8_t SITElement::running_status() { return bsm(ptr[2], 4, 3); }
+uint16_t SITElement::descriptor_loop_length() { return bsm(read16(&ptr[2]), 0, 12); }
+MemoryChunk SITElement::descriptor() { return MemoryChunk(ptr + 4, descriptor_loop_length()); }
+int SITElement::size() { return descriptor_loop_length() + 4; }
+
+SIT::SIT(PsiSection section) : section(section) {}
+
+MemoryChunk SIT::transmissionDescriptor() { return transmissionDescriptor_; }
+
+bool SIT::parse() {
+    payload_ = section.payload();
+    // transmission_info_loop_length(12) を含む2バイトの後ろに伝送情報の記述子が続く
+    constexpr int headerLength = 2;
+    constexpr int serviceHeaderLength = 4;
+    if ((int)payload_.length < headerLength) return false;
+    const int transmissionLength = bsm(read16(&payload_.data[0]), 0, 12);
+    if (headerLength + transmissionLength > (int)payload_.length) return false;
+    transmissionDescriptor_ = MemoryChunk(&payload_.data[headerLength], transmissionLength);
+    int offset = headerLength + transmissionLength;
+    while (offset < (int)payload_.length) {
+        if ((int)payload_.length - offset < serviceHeaderLength) return false;
+        SITElement elem(&payload_.data[offset]);
+        if (elem.size() > (int)payload_.length - offset) return false;
+        elems.push_back(elem);
+        offset += elem.size();
+    }
+    return true;
+}
+
+bool SIT::check() const {
+    if (section.table_id() != 0x7F) return false;
+    if (section.section_syntax_indicator() != 1) return false;
+    return true;
+}
+
+int SIT::numElems() const {
+    return int(elems.size());
+}
+
+SITElement SIT::get(int i) const {
+    return elems[i];
+}
 PsiParser::PsiParser(AMTContext& ctx)
     : AMTObject(ctx), packetClock(-1) {}
 
@@ -869,6 +1006,7 @@ TsPacketSelector::TsPacketSelector(AMTContext& ctx)
     , PsiParserHEIT(ctx, *this)
     , PsiParserMEIT(ctx, *this)
     , PsiParserLEIT(ctx, *this)
+    , PsiParserSIT(ctx, *this)
     , pmtPid(-1)
     , videoDelegator(*this)
     , captionDelegator(*this)
@@ -903,6 +1041,7 @@ void TsPacketSelector::resetParser() {
     PsiParserHEIT.clear();
     PsiParserMEIT.clear();
     PsiParserLEIT.clear();
+    PsiParserSIT.clear();
 }
 
 void TsPacketSelector::inputTsPacket(int64_t clock, TsPacket packet) {
@@ -938,6 +1077,10 @@ TsPacketSelector::EITDelegator::EITDelegator(AMTContext& ctx, TsPacketSelector& 
 void TsPacketSelector::EITDelegator::onPsiSection(int64_t clock, PsiSection section) {
     this_.onEitUpdated(section);
 }
+TsPacketSelector::SITDelegator::SITDelegator(AMTContext& ctx, TsPacketSelector& this_) : PsiUpdatedDetector(ctx), this_(this_) {}
+/* virtual */ void TsPacketSelector::SITDelegator::onTableUpdated(int64_t clock, PsiSection section) {
+    this_.onSitUpdated(clock, section);
+}
 TsPacketSelector::VideoDelegator::VideoDelegator(TsPacketSelector& this_) : this_(this_) {}
 /* virtual */ void TsPacketSelector::VideoDelegator::onTsPacket(int64_t clock, TsPacket packet) {
     this_.onVideoPacket(clock, packet);
@@ -958,6 +1101,8 @@ void TsPacketSelector::initHandlerTable(PidHandlerTable* table) {
     table->addConstant(0x0012, &PsiParserHEIT);
     table->addConstant(0x0026, &PsiParserMEIT);
     table->addConstant(0x0027, &PsiParserLEIT);
+    // パーシャルTS (m2ts) のSIT。EIT/TOTの代わりに番組情報と現在時刻を伝送する
+    table->addConstant(0x001F, &PsiParserSIT);
 }
 
 void TsPacketSelector::onPatUpdated(PsiSection section) {
@@ -1120,6 +1265,53 @@ void TsPacketSelector::onEitUpdated(PsiSection section) {
             if (audio.parse()) components[audio.componentTag] = audio.info;
         }
     }
+    updateAudioComponents(std::move(components));
+}
+
+void TsPacketSelector::onSitUpdated(int64_t clock, PsiSection section) {
+    constexpr int audioComponentTag = 0xc4;
+    constexpr int partialTSTimeTag = 0xc3;
+    if (selectorHandler == nullptr || !section.current_next_indicator()) return;
+    SIT sit(section);
+    if (!sit.parse() || !sit.check()) return;
+    // 現在時刻はTOTの代わりにパーシャルトランスポートストリームタイム記述子から取る
+    // 伝送情報のループを優先し、なければサービスのループのものを使う
+    JSTTime jstTime;
+    for (auto desc : ParseDescriptors(sit.transmissionDescriptor())) {
+        if (desc.tag() != partialTSTimeTag) continue;
+        PartialTSTimeDescriptor timeDesc(desc);
+        if (timeDesc.parse() && timeDesc.jstTime.time != 0) {
+            jstTime = timeDesc.jstTime;
+            break;
+        }
+    }
+    std::map<int, AudioComponentInfo> components;
+    bool hasService = false;
+    for (int i = 0; i < sit.numElems(); i++) {
+        auto elem = sit.get(i);
+        if (elem.service_id() != SID_) continue;
+        hasService = true;
+        for (auto desc : ParseDescriptors(elem.descriptor())) {
+            if (desc.tag() == audioComponentTag) {
+                AudioComponentDescriptor audio(desc);
+                if (audio.parse()) components[audio.componentTag] = audio.info;
+            } else if (desc.tag() == partialTSTimeTag && jstTime.time == 0) {
+                PartialTSTimeDescriptor timeDesc(desc);
+                if (timeDesc.parse() && timeDesc.jstTime.time != 0) {
+                    jstTime = timeDesc.jstTime;
+                }
+            }
+        }
+    }
+    if (clock != -1 && jstTime.time != 0) {
+        selectorHandler->onTime(clock, jstTime);
+    }
+    if (hasService) {
+        updateAudioComponents(std::move(components));
+    }
+}
+
+void TsPacketSelector::updateAudioComponents(std::map<int, AudioComponentInfo> components) {
     const auto equal = [](const auto& a, const auto& b) {
         const auto& x = a.second;
         const auto& y = b.second;
