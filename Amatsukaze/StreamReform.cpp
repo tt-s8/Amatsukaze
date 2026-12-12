@@ -1863,23 +1863,38 @@ std::string StreamReformInfo::genTSReplaceCutManifest(const EncodeFileKey& key, 
         int segStart = 0;
         for (int i = 1; i <= (int)frames.size(); i++) {
             bool boundary = (i == (int)frames.size()) || (frames[i] != frames[i - 1] + 1);
+            bool discontinuity = false;
             if (!boundary) {
                 const auto& prev = srcFrames[frames[i - 1]];
                 const auto& cur = srcFrames[frames[i]];
-                if (cur.pts - (prev.pts + prev.frameDuration) >= discontinuityThreshold) {
+                // frameDurationは次フレームとのPTS差で再計算されているため、
+                // ギャップ判定には使えない。PTS差そのもので判定する
+                // (通常のフレーム間隔は最大でも0.1秒程度)。
+                if (cur.pts - prev.pts >= discontinuityThreshold + MPEG_CLOCK_HZ / 10) {
                     boundary = true;
+                    discontinuity = true;
                     if (hasDiscontinuity != nullptr) {
                         *hasDiscontinuity = true;
                     }
                     ctx.infoF(_T("tsreplace PTS不連続をカットとして扱います: %.3f秒のギャップ (frame=%d)"),
-                        (cur.pts - (prev.pts + prev.frameDuration)) / MPEG_CLOCK_HZ, frames[i]);
+                        (cur.pts - prev.pts) / MPEG_CLOCK_HZ, frames[i]);
                 }
             }
             if (boundary) {
                 const int startIdx = frames[segStart];
                 const int endIdx = frames[i - 1];
                 const double startPts = srcFrames[startIdx].pts;
-                const double endPts = srcFrames[endIdx].pts + srcFrames[endIdx].frameDuration;
+                double endPts = srcFrames[endIdx].pts + srcFrames[endIdx].frameDuration;
+                if (discontinuity) {
+                    // frameDurationにギャップが含まれているので、公称フレーム間隔で終わらせる
+                    double nominalDuration = (i >= 2 && frames[i - 1] == frames[i - 2] + 1)
+                        ? srcFrames[endIdx].pts - srcFrames[frames[i - 2]].pts
+                        : MPEG_CLOCK_HZ / 30.0;
+                    if (!(nominalDuration > 0.0) || nominalDuration > MPEG_CLOCK_HZ / 10) {
+                        nominalDuration = MPEG_CLOCK_HZ / 30.0;
+                    }
+                    endPts = srcFrames[endIdx].pts + nominalDuration;
+                }
                 if (endPts > startPts) {
                     keepSegs.push_back({ startPts, endPts });
                 }
