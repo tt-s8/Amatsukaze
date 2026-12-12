@@ -24,6 +24,10 @@ goto lock
 for /f "usebackq delims=" %%A in (`git describe --tags`) do set "VER_FULL=%%A"
 for /f "usebackq delims= tokens=*" %%A in (`git describe "--abbrev=0" --tags`) do set "VER_TAG=%%A"
 
+rem タグが無い環境 (forkやshallow clone) ではgit describeが失敗するので、既定値を使う.
+if "%VER_FULL%"=="" set "VER_FULL=unknown"
+if "%VER_TAG%"=="" set "VER_TAG=0.0.0.0"
+
 > "%_TMP%" (
 echo #define AMATSUKAZE_VERSION "%VER_FULL%"
 echo #define AMATSUKAZE_PRODUCTVERSION %VER_TAG:.=,%
