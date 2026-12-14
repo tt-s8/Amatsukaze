@@ -152,10 +152,10 @@ public:
                 line.append(buf);
                 continue;
             } else {
-                // 改行文字を取り除く
+                // 改行文字を取り除く (空行ではlenが0になるため範囲外を参照しない)
                 size_t len = strlen(buf);
-                if (buf[len - 1] == '\n') buf[--len] = 0;
-                if (buf[len - 1] == '\r') buf[--len] = 0;
+                if (len > 0 && buf[len - 1] == '\n') buf[--len] = 0;
+                if (len > 0 && buf[len - 1] == '\r') buf[--len] = 0;
                 line.append(buf);
                 break;
             }
