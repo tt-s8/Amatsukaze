@@ -970,8 +970,10 @@ MakeChapter::MakeChapter(AMTContext& ctx,
     auto elements = readJls(path);
     const auto metadataPoints = readMetadataChapterPoints();
     if (elements.empty()) {
-        const int numFrames = (int)reformInfo.getFilterSourceFrames(videoFileIndex).size();
-        if (numFrames <= 0 || metadataPoints.empty()) {
+        // レコーダーチャプターがない場合はフレーム数を参照せずに従来どおりエラーにする
+        const int numFrames = metadataPoints.empty() ? 0
+            : (int)reformInfo.getFilterSourceFrames(videoFileIndex).size();
+        if (numFrames <= 0) {
             THROWF(FormatException, "join_logo_scp.exeの詳細ファイルに有効なチャプター区間がありません: %s", path.c_str());
         }
         // CM解析結果がなくても、レコーダーチャプターだけで生成できるよう全体を1区間とする
