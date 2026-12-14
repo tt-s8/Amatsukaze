@@ -43,6 +43,11 @@ extern "C" AMATSUKAZE_API int TestSubProcessStartOrder(const tchar* childCommand
 extern "C" AMATSUKAZE_API int CheckGeneratedCmOutputForTest(
     const tchar* workDir, int numFrames);
 
+// pydtcpipの.metadata.jsonからチャプター位置(ms)を読み、件数と先頭・末尾を返す。
+// 成功時0、チャプターなし・読み込み失敗時1を返す。
+extern "C" AMATSUKAZE_API int ParsePydtcpipChaptersForTest(
+    const tchar* metadataPath, int* count, int64_t* firstMs, int64_t* lastMs);
+
 namespace test {
 
 int PrintCRCTable(AMTContext& ctx, const ConfigWrapper& setting);

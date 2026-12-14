@@ -32,6 +32,34 @@ DECODER_TYPE GetLogoAnalysisDecoderType(const DecoderSetting& decoderSetting, co
     }
 }
 
+// pydtcpipの.metadata.jsonからチャプター位置(ms)を抽出する。
+// position_msはchapters配下にしか現れないため、JSON全体から拾ってよい。
+std::vector<int64_t> ParseMetadataChapterPoints(const tstring& path) {
+    std::vector<int64_t> points;
+    if (!File::exists(path)) {
+        return points;
+    }
+    File file(path, _T("r"));
+    std::string text;
+    std::string line;
+    while (file.getline(line)) {
+        text += line;
+        text += '\n';
+    }
+    static const std::regex pointRegex(R"("position_ms"\s*:\s*(\d+))");
+    const std::sregex_iterator end;
+    for (auto it = std::sregex_iterator(text.begin(), text.end(), pointRegex); it != end; ++it) {
+        try {
+            points.push_back(std::stoll((*it)[1].str()));
+        } catch (const std::out_of_range&) {
+            // 範囲外の値は無視する
+        }
+    }
+    std::sort(points.begin(), points.end());
+    points.erase(std::unique(points.begin(), points.end()), points.end());
+    return points;
+}
+
 std::vector<int> ParseTrimAVS(const std::string& str) {
     static const std::regex trim(R"(trim\s*\(\s*(\d+)\s*,\s*(\d+)\s*\))", std::regex::icase);
     std::vector<int> trims;
@@ -940,10 +968,18 @@ MakeChapter::MakeChapter(AMTContext& ctx,
     , reformInfo(reformInfo) {
     const auto path = setting.getTmpJlsPath(videoFileIndex);
     auto elements = readJls(path);
+    const auto metadataPoints = readMetadataChapterPoints();
     if (elements.empty()) {
-        THROWF(FormatException, "join_logo_scp.exeの詳細ファイルに有効なチャプター区間がありません: %s", path.c_str());
+        const int numFrames = (int)reformInfo.getFilterSourceFrames(videoFileIndex).size();
+        if (numFrames <= 0 || metadataPoints.empty()) {
+            THROWF(FormatException, "join_logo_scp.exeの詳細ファイルに有効なチャプター区間がありません: %s", path.c_str());
+        }
+        // CM解析結果がなくても、レコーダーチャプターだけで生成できるよう全体を1区間とする
+        chapters.push_back({ 0, numFrames, 0, "A", false, false, false });
+    } else {
+        makeBase(trims, std::move(elements));
     }
-    makeBase(trims, std::move(elements));
+    applyMetadataChapters(videoFileIndex, metadataPoints);
 }
 
 extern "C" AMATSUKAZE_API int CheckGeneratedCmOutputForTest(
@@ -971,6 +1007,21 @@ extern "C" AMATSUKAZE_API int CheckGeneratedCmOutputForTest(
     } catch (...) {
         return -1;
     }
+}
+
+extern "C" AMATSUKAZE_API int ParsePydtcpipChaptersForTest(
+    const tchar* metadataPath, int* count, int64_t* firstMs, int64_t* lastMs) {
+    if (metadataPath == nullptr || count == nullptr || firstMs == nullptr || lastMs == nullptr) {
+        return 1;
+    }
+    const auto points = ParseMetadataChapterPoints(metadataPath);
+    if (points.empty()) {
+        return 1;
+    }
+    *count = (int)points.size();
+    *firstMs = points.front();
+    *lastMs = points.back();
+    return 0;
 }
 
 void MakeChapter::exec(EncodeFileKey key) {
@@ -1074,6 +1125,96 @@ void MakeChapter::makeBase(std::vector<int> trims, std::vector<JlsElement> eleme
             }
         }
     }
+}
+
+std::vector<int64_t> MakeChapter::readMetadataChapterPoints() {
+    // 入力ファイルの横にあるpydtcpipの.metadata.jsonを探す
+    // (.normalized付きのファイル名では外した名前でも探す)
+    std::vector<tstring> candidates;
+    const tstring srcPaths[] = { setting.getSrcFileOriginalPath(), setting.getSrcFilePath() };
+    for (const auto& srcPath : srcPaths) {
+        if (srcPath.empty()) continue;
+        const auto slashPos = srcPath.find_last_of(_T("/\\"));
+        const auto dotPos = srcPath.find_last_of(_T('.'));
+        tstring base = (dotPos != tstring::npos && (slashPos == tstring::npos || dotPos > slashPos))
+            ? srcPath.substr(0, dotPos) : srcPath;
+        candidates.push_back(base + _T(".metadata.json"));
+        const tstring normalizedSuffix = _T(".normalized");
+        if (ends_with(base, normalizedSuffix)) {
+            candidates.push_back(base.substr(0, base.size() - normalizedSuffix.size()) + _T(".metadata.json"));
+        }
+    }
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    for (const auto& candidate : candidates) {
+        auto points = ParseMetadataChapterPoints(candidate);
+        if (!points.empty()) {
+            ctx.infoF(_T("pydtcpipのチャプターを読み込みました: %d件 (%s)"),
+                (int)points.size(), candidate.c_str());
+            return points;
+        }
+    }
+    return std::vector<int64_t>();
+}
+
+void MakeChapter::applyMetadataChapters(int videoFileIndex, const std::vector<int64_t>& pointsMs) {
+    if (pointsMs.empty() || chapters.empty()) {
+        return;
+    }
+    const auto& srcFrames = reformInfo.getFilterSourceFrames(videoFileIndex);
+    if (srcFrames.empty()) {
+        return;
+    }
+    // チャプター位置は録画内容の経過時間なので、カット編集のPTSギャップを
+    // 除いた累積フレーム時間でフレーム番号へ変換する
+    const double maxNormalDuration = MPEG_CLOCK_HZ / 10.0;
+    std::vector<double> prefix(srcFrames.size() + 1, 0.0);
+    double lastNormalDuration = MPEG_CLOCK_HZ / 30.0;
+    for (size_t i = 0; i < srcFrames.size(); i++) {
+        double duration = srcFrames[i].frameDuration;
+        if (duration > 0.0 && duration <= maxNormalDuration) {
+            lastNormalDuration = duration;
+        } else {
+            duration = lastNormalDuration;
+        }
+        prefix[i + 1] = prefix[i] + duration;
+    }
+    // 境界フレームとチャプター番号の対応
+    std::vector<std::pair<int, int>> boundaries;
+    for (size_t i = 0; i < pointsMs.size(); i++) {
+        if (pointsMs[i] <= 0) continue;
+        const double target = pointsMs[i] * (MPEG_CLOCK_HZ / 1000.0);
+        const int frame = (int)(std::lower_bound(prefix.begin(), prefix.end(), target) - prefix.begin());
+        if (frame <= 0 || frame >= (int)srcFrames.size()) continue;
+        if (!boundaries.empty() && boundaries.back().first == frame) continue;
+        boundaries.push_back({ frame, (int)i + 1 });
+    }
+    if (boundaries.empty()) {
+        return;
+    }
+    std::vector<JlsElement> split;
+    for (const auto& chapter : chapters) {
+        int start = chapter.frameStart;
+        std::string comment = chapter.comment;
+        for (const auto& boundary : boundaries) {
+            const int frame = boundary.first;
+            if (frame <= start || frame >= chapter.frameEnd) continue;
+            JlsElement part = chapter;
+            part.frameStart = start;
+            part.frameEnd = frame;
+            part.comment = comment;
+            split.push_back(part);
+            start = frame;
+            // CM区間内ではCM判定を維持し、それ以外はレコーダーチャプター名にする
+            comment = chapter.isCut ? "CM" : "チャプター" + std::to_string(boundary.second);
+        }
+        JlsElement part = chapter;
+        part.frameStart = start;
+        part.comment = comment;
+        split.push_back(part);
+    }
+    chapters = std::move(split);
+    ctx.infoF(_T("レコーダーチャプターで分割しました: %d箇所"), (int)boundaries.size());
 }
 
 std::vector<MakeChapter::JlsElement> MakeChapter::makeFileChapter(EncodeFileKey key) {
