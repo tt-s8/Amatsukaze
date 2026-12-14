@@ -449,11 +449,21 @@ double StreamReformInfo::getFirstDataPTS() const {
 
 // フィルタ入力映像フレーム
 const std::vector<FilterSourceFrame>& StreamReformInfo::getFilterSourceFrames(int videoFileIndex) const {
+    // prepare()前など対象がない場合は範囲外参照せず空リストを返す
+    static const std::vector<FilterSourceFrame> empty;
+    if (videoFileIndex < 0 || videoFileIndex >= (int)filterFrameList_.size()) {
+        return empty;
+    }
     return filterFrameList_[videoFileIndex];
 }
 
 // フィルタ入力音声フレーム
 const std::vector<FilterAudioFrame>& StreamReformInfo::getFilterSourceAudioFrames(int videoFileIndex) const {
+    // prepare()前など対象がない場合は範囲外参照せず空リストを返す
+    static const std::vector<FilterAudioFrame> empty;
+    if (videoFileIndex < 0 || videoFileIndex >= (int)filterAudioFrameList_.size()) {
+        return empty;
+    }
     return filterAudioFrameList_[videoFileIndex];
 }
 
