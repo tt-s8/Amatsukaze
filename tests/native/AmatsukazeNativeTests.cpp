@@ -2434,6 +2434,32 @@ private:
     bool created_ = false;
 };
 
+bool TestPydtcpipChapters(tstring& diagnostic) {
+    ScopedTempDirectory directory;
+    if (!Expect(directory.ok(), _T("チャプター試験用のディレクトリを作成できませんでした"), diagnostic)) return false;
+    const std::filesystem::path metadataPath = std::filesystem::path(directory.path()) / "TS_0000000.metadata.json";
+    {
+        std::ofstream file(metadataPath, std::ios::binary);
+        file << "{\"chapters\": {\"status\": \"known\", \"chapters\": ["
+            "{\"position_ms\": 0, \"source_position\": null, \"is_estimated\": false},"
+            "{\"position_ms\": 79579, \"source_position\": null, \"is_estimated\": false},"
+            "{\"position_ms\": 926942, \"source_position\": null, \"is_estimated\": false}]}}";
+        if (!Expect(file.good(), _T("チャプター試験用のmetadata.jsonを書き込めませんでした"), diagnostic)) return false;
+    }
+    int count = 0;
+    int64_t firstMs = -1;
+    int64_t lastMs = -1;
+    const tstring metadataPathStr = metadataPath.native();
+    if (!Expect(ParsePydtcpipChaptersForTest(metadataPathStr.c_str(), &count, &firstMs, &lastMs) == 0,
+            _T("pydtcpipチャプターを読み込めませんでした"), diagnostic)) return false;
+    if (!Expect(count == 3 && firstMs == 0 && lastMs == 926942,
+            _T("pydtcpipチャプターの件数または位置が不正です"), diagnostic)) return false;
+    const tstring missingPath = (std::filesystem::path(directory.path()) / "missing.metadata.json").native();
+    if (!Expect(ParsePydtcpipChaptersForTest(missingPath.c_str(), &count, &firstMs, &lastMs) == 1,
+            _T("存在しないmetadata.jsonで失敗しませんでした"), diagnostic)) return false;
+    return true;
+}
+
 bool TestGeneratedCmOutput(tstring& diagnostic) {
     ScopedTempDirectory directory;
     if (!Expect(directory.ok(), _T("CM解析試験用のディレクトリを作成できませんでした"), diagnostic)) return false;
@@ -4728,6 +4754,7 @@ constexpr TestCase TEST_CASES[] = {
     { _T("nicojk_source"), TestNicoJKSource },
     { _T("nicojk_log_script_argument"), TestNicoJKLogScriptArgument },
     { _T("generated_cm_output"), TestGeneratedCmOutput },
+    { _T("pydtcpip_chapters"), TestPydtcpipChapters },
     { _T("cm_cut_offset"), TestCMCutOffset },
     { _T("cm_cut_offset_command_line"), TestCMCutOffsetCommandLine },
     { _T("wave_header"), TestWaveHeader },

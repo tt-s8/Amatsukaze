@@ -174,6 +174,12 @@ private:
 
     void makeBase(std::vector<int> trims, std::vector<JlsElement> elements);
 
+    // pydtcpipの.metadata.jsonにあるレコーダーチャプター位置(ms)を読み込む
+    std::vector<int64_t> readMetadataChapterPoints();
+
+    // レコーダーチャプター位置で既存チャプター区間を分割する
+    void applyMetadataChapters(int videoFileIndex, const std::vector<int64_t>& pointsMs);
+
     std::vector<JlsElement> makeFileChapter(EncodeFileKey key);
 
     void writeChapter(const std::vector<JlsElement>& chapters, EncodeFileKey key);
