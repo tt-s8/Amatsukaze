@@ -206,6 +206,9 @@ namespace Amatsukaze.Models
         #endregion
 
         public bool IsComplete { get { return Model.State == QueueState.Complete; } }
+        // 通常とテストはエンコード完了の色を維持し、チェック・解析のみの完了を区別する。
+        public bool IsCheckComplete => IsComplete && (Model.Mode is ProcMode.DrcsCheck or ProcMode.FilterAdjust);
+        public bool IsCmAnalysisComplete => IsComplete && Model.Mode.HasCmAnalysis();
         private bool IsBatchMode => Model.Mode is ProcMode.Batch or ProcMode.AutoBatch;
         public bool CanOpenTrimAdjust => Model != null && IsComplete && (IsBatchMode || Model.Mode.HasCmAnalysis());
         public bool CanOpenFilterAdjust => Model != null && IsComplete && (IsBatchMode || Model.Mode.IsAnalysisOnly());
@@ -2590,6 +2593,18 @@ namespace Amatsukaze.Models
         }
         #endregion
 
+        #region EnableAnalysisReuse変更通知プロパティ
+        public bool EnableAnalysisReuse {
+            get { return Data.EnableAnalysisReuse; }
+            set {
+                if (Data.EnableAnalysisReuse == value)
+                    return;
+                Data.EnableAnalysisReuse = value;
+                RaisePropertyChanged();
+            }
+        }
+        #endregion
+
         #region DisableLogFile変更通知プロパティ
         public bool DisableLogFile {
             get { return Data.DisableLogFile; }
@@ -4374,6 +4389,20 @@ namespace Amatsukaze.Models
                 if (Model.CopyTrimAVS == value)
                     return;
                 Model.CopyTrimAVS = value;
+                RaisePropertyChanged();
+            }
+        }
+        #endregion
+
+        #region OutputChapterExe変更通知プロパティ
+        public bool OutputChapterExe
+        {
+            get { return Model.OutputChapterExe; }
+            set
+            {
+                if (Model.OutputChapterExe == value)
+                    return;
+                Model.OutputChapterExe = value;
                 RaisePropertyChanged();
             }
         }
